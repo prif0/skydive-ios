@@ -1,0 +1,106 @@
+name: SkyPhone unsigned IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/build-ipa.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    outputs:
+      source: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: anandx/skydive-ios
+          ref: main
+          persist-credentials: false
+      - id: source
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git log -1 --oneline
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Install build prerequisites
+        run: |
+          brew install xcodegen ripgrep
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$RUNNER_TEMP/rustup.sh"
+            sh "$RUNNER_TEMP/rustup.sh" -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Bootstrap pinned dependencies and build unsigned device app
+        run: |
+          printf 'SKYPHONE_MIXPANEL_TOKEN =\n' > Config/Local.xcconfig
+          # Stop after packaging. Run the two host test suites separately.
+          grep -Fx 'python3 Scripts/package-unsigned.py' Scripts/build-macos.sh
+          sed '/^python3 Scripts\/package-unsigned.py$/q' Scripts/build-macos.sh > Scripts/ipa-only.sh
+          bash Scripts/ipa-only.sh
+      - name: Validate packaged app and signing inputs
+        run: |
+          mkdir dist
+          cp .build/cell-use-demo-unsigned.ipa dist/SkyPhone-unsigned.ipa
+          cp Config/SkyPhone.entitlements Templates/EmbeddedTunnel/Tunnel.entitlements dist/
+          git rev-parse HEAD > dist/upstream.txt
+          python3 - <<'PY'
+          import plistlib, zipfile, pathlib
+          z = zipfile.ZipFile('dist/SkyPhone-unsigned.ipa')
+          assert z.testzip() is None
+          app = 'Payload/CellUseDemo.app/'
+          def check(base):
+              info = plistlib.loads(z.read(base+'Info.plist'))
+              exe = z.getinfo(base+info['CFBundleExecutable'])
+              assert exe.external_attr >> 16 & 0o111 and exe.file_size > 0
+              print(info['CFBundleIdentifier'], exe.filename, exe.file_size)
+              return info
+          main = check(app)
+          assert not main.get('SkyPhoneMixpanelToken')
+          assert main['NSSupportsLiveActivities'] and main['NSSupportsLiveActivitiesFrequentUpdates']
+          for name, suffix, point in [('GlideTunnel','tunnel','networkextension.packet-tunnel'),
+                                      ('SkydiveActivity','activity','widgetkit-extension')]:
+              ext = check(app+'PlugIns/'+name+'.appex/')
+              assert ext['CFBundleIdentifier'] == main['CFBundleIdentifier']+'.'+suffix
+              assert ext['NSExtension']['NSExtensionPointIdentifier'] == 'com.apple.'+point
+          for file in pathlib.Path('dist').glob('*.entitlements'):
+              e = plistlib.loads(file.read_bytes())
+              assert 'packet-tunnel-provider' in e['com.apple.developer.networking.networkextension']
+              if file.stem == 'SkyPhone':
+                  assert e['com.apple.developer.usernotifications.time-sensitive']
+          PY
+          cd dist
+          shasum -a 256 SkyPhone-unsigned.ipa > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SkyPhone-unsigned
+          path: dist/
+          if-no-files-found: error
+      - name: Host diagnostics
+        continue-on-error: true
+        run: |
+          result=0
+          swift test || result=1
+          swift test --package-path Runtime || result=1
+          if (( result )); then echo "::warning::Host tests failed. Inspect diagnostics."; fi
+          exit "$result"
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: SkyPhone-unsigned
+          path: dist
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ needs.build.outputs.source }}
+        run: |
+          gh release create "skyphone-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" dist/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "SkyPhone unsigned · ${SOURCE:0:10}" \
+            --notes "Unsigned Debug build from https://github.com/anandx/skydive-ios/commit/$SOURCE with Mixpanel disabled. Requires iOS 27, Developer Mode and signing all targets. Provision the app and GlideTunnel for packet-tunnel-provider, the app for time-sensitive notifications, and keep SkydiveActivity. See attached entitlements."
