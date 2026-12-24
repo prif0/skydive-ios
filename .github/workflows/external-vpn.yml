@@ -1,0 +1,114 @@
+name: SkyPhone external VPN (free Apple ID)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/external-vpn.yml, free/external-vpn.patch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    outputs:
+      source: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: anandx/skydive-ios
+          ref: main
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          path: fork-build
+          sparse-checkout: free
+          persist-credentials: false
+      - name: Apply external-only VPN support
+        run: |
+          git apply --check fork-build/free/external-vpn.patch
+          git apply fork-build/free/external-vpn.patch
+          if grep -Eq 'GlideTunnel|CODE_SIGN_ENTITLEMENTS' project.yml; then exit 1; fi
+          if grep -Eq 'NETunnelProviderManager|startVPNTunnel' Sources/CellUseTunnel/CellUseTunnelController.swift; then exit 1; fi
+      - id: source
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git log -1 --oneline
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Install build prerequisites
+        run: |
+          brew install xcodegen ripgrep
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$RUNNER_TEMP/rustup.sh"
+            sh "$RUNNER_TEMP/rustup.sh" -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Bootstrap pinned dependencies and build unsigned device app
+        run: |
+          printf 'PROBE_BUNDLE_ID = io.prif0.skyphone.external\nSKYPHONE_MIXPANEL_TOKEN =\n' > Config/Local.xcconfig
+          # Stop after packaging. Run the two host test suites separately.
+          grep -Fx 'python3 Scripts/package-unsigned.py' Scripts/build-macos.sh
+          sed '/^python3 Scripts\/package-unsigned.py$/q' Scripts/build-macos.sh > Scripts/ipa-only.sh
+          bash Scripts/ipa-only.sh
+      - name: Validate packaged app and signing inputs
+        run: |
+          mkdir dist
+          cp .build/cell-use-demo-unsigned.ipa dist/SkyPhone-ExternalVPN.ipa
+          cp Scripts/configure-background-identifier.py dist/
+          git rev-parse HEAD > dist/upstream.txt
+          python3 - <<'PY'
+          import plistlib, zipfile, pathlib
+          z = zipfile.ZipFile('dist/SkyPhone-ExternalVPN.ipa')
+          assert z.testzip() is None
+          app = 'Payload/CellUseDemo.app/'
+          def check(base):
+              info = plistlib.loads(z.read(base+'Info.plist'))
+              exe = z.getinfo(base+info['CFBundleExecutable'])
+              assert exe.external_attr >> 16 & 0o111 and exe.file_size > 0
+              print(info['CFBundleIdentifier'], exe.filename, exe.file_size)
+              return info
+          main = check(app)
+          assert not main.get('SkyPhoneMixpanelToken')
+          assert main['NSSupportsLiveActivities'] and main['NSSupportsLiveActivitiesFrequentUpdates']
+          assert main['CFBundleIdentifier'] == 'io.prif0.skyphone.external'
+          assert main['BGTaskSchedulerPermittedIdentifiers'] == [main['CFBundleIdentifier']+'.probe.*']
+          assert not any('GlideTunnel' in n for n in z.namelist())
+          ext = check(app+'PlugIns/SkydiveActivity.appex/')
+          assert ext['CFBundleIdentifier'] == main['CFBundleIdentifier']+'.activity'
+          assert ext['NSExtension']['NSExtensionPointIdentifier'] == 'com.apple.widgetkit-extension'
+          appcode = z.read(app+'CellUseDemo.debug.dylib')
+          assert b'LocalDevVPN' in appcode and b'NETunnelProviderManager' not in appcode
+          PY
+          cd dist
+          shasum -a 256 SkyPhone-ExternalVPN.ipa > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: SkyPhone-ExternalVPN
+          path: dist/
+          if-no-files-found: error
+      - name: Host diagnostics
+        run: |
+          result=0
+          swift test || result=1
+          swift test --package-path Runtime || result=1
+          if (( result )); then echo "::warning::Host tests failed. Inspect diagnostics."; fi
+          exit "$result"
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: SkyPhone-ExternalVPN
+          path: dist
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ needs.build.outputs.source }}
+        run: |
+          gh release create "external-vpn-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" dist/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title "SkyPhone External VPN · ${SOURCE:0:10}" \
+            --notes "Unsigned iOS 27 Debug build from https://github.com/anandx/skydive-ios/commit/$SOURCE with the external VPN patch and Mixpanel disabled. Sign the app and keep SkydiveActivity. Connect LocalDevVPN first (Device IP 10.7.0.1/32, Tunnel IP 10.7.1.1/32). Enable Developer Mode, Wi-Fi and Local Network access. No embedded VPN or time-sensitive notification entitlement. Device behavior has not been tested."
