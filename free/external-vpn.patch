@@ -121,10 +121,10 @@ index f2ec83e..8241d14 100644
                  content.body = "Your test notification arrived."
                  content.sound = .default
 diff --git a/Sources/CellUseTunnel/CellUseTunnelController.swift b/Sources/CellUseTunnel/CellUseTunnelController.swift
-index cd67465..eeb311d 100644
+index cd67465..754af6f 100644
 --- a/Sources/CellUseTunnel/CellUseTunnelController.swift
 +++ b/Sources/CellUseTunnel/CellUseTunnelController.swift
-@@ -1,216 +1,45 @@
+@@ -1,216 +1,48 @@
  #if os(iOS)
  import Foundation
 -import Darwin
@@ -157,13 +157,24 @@ index cd67465..eeb311d 100644
 -        return manager?.connection.status ?? .invalid
 +        guard let sharedRoute, ExistingLocalRoute.current() == sharedRoute else { return .disconnected }
 +        return .connected
++    }
++
++    private func verifyRoute() async throws -> Bool {
++        generation &+= 1
++        let attempt = generation
++        let route = await ExistingLocalRoute.verify()
++        try Task.checkCancellation()
++        guard generation == attempt else { throw CancellationError() }
++        sharedRoute = route
++        return route != nil
      }
  
 -    /// Saves the profile (iOS can ask for consent), starts it, and waits for connected.
 -    /// The timeout covers tunnel startup, not time spent in the system consent dialog.
--    public func connect(configuration: TunnelConfiguration = .standard,
+     public func connect(configuration: TunnelConfiguration = .standard,
 -                        displayName: String = "cell-use local connection",
--                        confirmSwitch: @MainActor () async -> Bool = { false }) async throws {
++                        displayName: String = "LocalDevVPN",
+                         confirmSwitch: @MainActor () async -> Bool = { false }) async throws {
 -        guard !busy else { throw TunnelError.operationInProgress }
 -        guard !providerBundleIdentifier.isEmpty else { throw TunnelError.invalidConfiguration }
 -        busy = true
@@ -232,8 +243,10 @@ index cd67465..eeb311d 100644
 -            manager.connection.stopVPNTunnel()
 -            throw error
 -        }
--    }
--
++        guard configuration == .standard else { throw TunnelError.invalidConfiguration }
++        guard try await verifyRoute() else { throw TunnelError.connectionStopped }
+     }
+ 
 -    private func reuseOwnProfile(_ manager: NETunnelProviderManager,
 -                                 matching configuration: TunnelConfiguration) async throws -> Bool {
 -        switch manager.connection.status {
@@ -247,19 +260,14 @@ index cd67465..eeb311d 100644
 -        case .disconnecting: throw TunnelError.operationInProgress
 -        default: return false
 -        }
-+    private func verifyRoute() async throws -> Bool {
-+        generation &+= 1
-+        let attempt = generation
-+        let route = await ExistingLocalRoute.verify()
-+        try Task.checkCancellation()
-+        guard generation == attempt else { throw CancellationError() }
-+        sharedRoute = route
-+        return route != nil
++    public func recoverInterruptedStart() async throws -> Bool {
++        guard sharedRoute != nil else { return false }
++        return try await verifyRoute()
      }
  
 -    /// Renew only our own still-connected, standard, manually started route.
 -    /// Never rewrite preferences, displace another VPN or restart after Stop.
--    public func renewStalledRoute(until deadline: ContinuousClock.Instant,
+     public func renewStalledRoute(until deadline: ContinuousClock.Instant,
 -                                  eligible: @MainActor () -> Bool) async throws -> Bool {
 -        try checkCancellation()
 -        guard sharedRoute == nil, !busy, let manager, manager.isEnabled, !manager.isOnDemandEnabled,
@@ -291,13 +299,12 @@ index cd67465..eeb311d 100644
 -            manager.connection.stopVPNTunnel()
 -            throw error
 -        }
-+    public func connect(displayName: String, confirmSwitch: @MainActor () async -> Bool) async throws {
-+        guard try await verifyRoute() else { throw TunnelError.connectionStopped }
-     }
+-    }
++                                  eligible: @MainActor () -> Bool) async throws -> Bool { false }
  
 -    /// Recover a tunnel lost during an active connection request. Never create,
 -    /// enable, or rewrite a profile, or reverse an explicit disconnect.
-     public func recoverInterruptedStart() async throws -> Bool {
+-    public func recoverInterruptedStart() async throws -> Bool {
 -        try checkCancellation()
 -        guard sharedRoute == nil, !busy, let manager else { return false }
 -        busy = true
@@ -320,12 +327,10 @@ index cd67465..eeb311d 100644
 -        }
 -        try await waitUntilConnected(manager)
 -        return true
-+        guard sharedRoute != nil else { return false }
-+        return try await verifyRoute()
-     }
- 
+-    }
+-
 -    /// Stops only the profile selected by this controller, including pending startup.
--    public func disconnect() {
+     public func disconnect() {
 -        cancelled = true
 -        if sharedRoute != nil { sharedRoute = nil; return }
 -        manager?.connection.stopVPNTunnel()
@@ -335,9 +340,7 @@ index cd67465..eeb311d 100644
 -        try Task.checkCancellation()
 -        if cancelled { throw CancellationError() }
 -    }
-+    public func renewStalledRoute(until deadline: ContinuousClock.Instant,
-+                                  eligible: @MainActor () -> Bool) async throws -> Bool { false }
- 
+-
 -    private func waitUntilConnected(_ manager: NETunnelProviderManager,
 -                                    until limit: ContinuousClock.Instant? = nil,
 -                                    eligible: @MainActor () -> Bool = { true }) async throws {
@@ -358,7 +361,6 @@ index cd67465..eeb311d 100644
 -            try await Task.sleep(for: .milliseconds(150))
 -        }
 -        throw TunnelError.connectionTimedOut
-+    public func disconnect() {
 +        generation &+= 1
 +        sharedRoute = nil
      }
